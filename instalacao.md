@@ -25,8 +25,8 @@ Defaults: seed 42, 30 épocas, batch 64, entrada 128x128, LR `4e-3`, warmup 5 é
 
 ## ImageNet-100
 
-Baixar ImageNet-1K conforme sua licença e organizar a origem como `train/<classe>/` e `val/<classe>/`. Preparar as 100 classes usadas pelo projeto:
-
+Baixar (ImageNet-1K)[https://www.kaggle.com/api/v1/datasets/download/ambityga/imagenet100] e organizar a origem como `train/<classe>/` e `val/<classe>/`. Preparar as 100 classes usadas pelo projeto:
+    
 ```bash
 python prepare_imagenet100.py \
   --src /caminho/para/ILSVRC/Data/CLS-LOC \
