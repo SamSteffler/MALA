@@ -179,6 +179,27 @@ def get_args_parser():
     parser.add_argument('--world_size', default=1, type=int,
                         help='number of distributed processes')
     parser.add_argument('--dist_url', default='env://', help='url used to set up distributed training')
+
+    # MALA module ablation parameters
+    parser.add_argument('--attn-mode', default='mala', choices=['mala', 'std_linear', 'mala_no_sub'],
+                        help='Linear attention formulation (default: mala)')
+    parser.add_argument('--stage-attn', default='l,l,v,v', type=str,
+                        help='Comma-separated attention types per stage: l (linear/MALA) or v (vanilla softmax)')
+    parser.add_argument('--kernel-fn', default='elu1', choices=['elu1', 'relu', 'silu1'],
+                        help='Kernel feature map in linear attention (default: elu1)')
+    parser.add_argument('--no-lepe', action='store_false', dest='use_lepe',
+                        help='Disable 5x5 depthwise LePE conv in attention')
+    parser.add_argument('--no-attn-gate', action='store_false', dest='use_gate',
+                        help='Disable multiplicative output gate o in attention')
+    parser.add_argument('--no-rope', action='store_false', dest='use_rope',
+                        help='Disable 2D RoPE in attention')
+    parser.add_argument('--no-cpe', action='store_false', dest='use_cpe',
+                        help='Disable 3x3 depthwise conditional positional encoding in Block')
+    parser.add_argument('--norm-type', default='ln', choices=['ln', 'bn', 'gn'],
+                        help='Normalization type inside Block (default: ln)')
+    parser.add_argument('--no-ffn-subconv', action='store_false', dest='subconv',
+                        help='Disable 3x3 depthwise residual conv inside FFN')
+    parser.set_defaults(use_lepe=True, use_gate=True, use_rope=True, use_cpe=True, subconv=True)
     return parser
 
 
@@ -233,7 +254,7 @@ def main(args):
         num_workers=args.num_workers,
         pin_memory=args.pin_mem,
         drop_last=True,
-        persistent_workers=True
+        persistent_workers=(args.num_workers > 0)
     )
 
     data_loader_val = torch.utils.data.DataLoader(
@@ -242,7 +263,7 @@ def main(args):
         num_workers=args.num_workers,
         pin_memory=args.pin_mem,
         drop_last=False,
-        persistent_workers=True
+        persistent_workers=(args.num_workers > 0)
     )
 
     mixup_fn = None
@@ -260,7 +281,9 @@ def main(args):
     print(model)
     model.eval()
     flops = FlopCountAnalysis(model, torch.rand(1, 3, args.input_size, args.input_size))
+    total_flops = flops.total()
     print(flop_count_table(flops))
+    print(f"Total FLOPs: {total_flops / 1e9:.3f} G")
 
     if args.finetune:
         checkpoint = torch.load(args.finetune, map_location='cpu')
@@ -342,7 +365,7 @@ def main(args):
             checkpoint = torch.hub.load_state_dict_from_url(
                 args.resume, map_location='cpu', check_hash=True)
         else:
-            checkpoint = torch.load(args.resume, map_location='cpu')
+            checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)
         model_without_ddp.load_state_dict(checkpoint['model'], strict=False)
         if args.model_ema:                
             model_ema.ema.load_state_dict(checkpoint['model_ema'], strict=True)
@@ -444,14 +467,19 @@ def main(args):
 
         test_stats = evaluate(data_loader_val, model, device)
         print(f"Accuracy of the network on the {len(dataset_val)} test images: {test_stats['acc1']:.1f}%")
+        test_stats_ema = None
         if model_ema is not None:
             test_stats_ema = evaluate(data_loader_val, model_ema.ema, device)
             print(f"Accuracy of the network_ema on the {len(dataset_val)} test images: {test_stats_ema['acc1']:.1f}%")
+        prev_max = max_accuracy
         max_accuracy = max(max_accuracy, test_stats["acc1"])
-        if model_ema is not None:
+        if test_stats_ema is not None:
             max_accuracy = max(max_accuracy, test_stats_ema['acc1'])
         print('Max accuracy: {:.2f}%'.format(max_accuracy))
-        if (max_accuracy == test_stats["acc1"]) or (max_accuracy == test_stats_ema['acc1']):
+        is_best = (max_accuracy == test_stats["acc1"]) or (
+            test_stats_ema is not None and max_accuracy == test_stats_ema['acc1']
+        )
+        if args.output_dir and is_best and max_accuracy >= prev_max:
             if args.model_ema:
                     utils.save_on_master({
                         'model': model_without_ddp.state_dict(),
@@ -475,8 +503,7 @@ def main(args):
                 }, f"{args.output_dir}/best.pth")
         train_f = {'train_{}'.format(k): v for k, v in train_stats.items()}
         test_f = {'test_{}'.format(k): v for k, v in test_stats.items()}
-        if model_ema is not None:
-            test_ema_f = {'test_ema_{}'.format(k): v for k, v in test_stats_ema.items()}
+        test_ema_f = {'test_ema_{}'.format(k): v for k, v in test_stats_ema.items()} if test_stats_ema is not None else {}
         log_stats = dict({'epoch': epoch,
                           'n_parameters': n_parameters}, **train_f, **test_f, **test_ema_f)
 
@@ -487,6 +514,32 @@ def main(args):
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     print('Training time {}'.format(total_time_str))
+    if args.output_dir and utils.is_main_process():
+        summary = {
+            'model': args.model,
+            'data_set': args.data_set,
+            'input_size': args.input_size,
+            'epochs': args.epochs,
+            'batch_size': args.batch_size,
+            'n_parameters': n_parameters,
+            'total_flops': int(total_flops),
+            'max_accuracy': max_accuracy,
+            'total_time_sec': round(total_time, 2),
+            'peak_vram_mb': round(torch.cuda.max_memory_allocated() / (1024 ** 2), 2) if torch.cuda.is_available() else 0.0,
+            'ablation': {
+                'attn_mode': args.attn_mode,
+                'stage_attn': args.stage_attn,
+                'kernel_fn': args.kernel_fn,
+                'use_lepe': args.use_lepe,
+                'use_gate': args.use_gate,
+                'use_rope': args.use_rope,
+                'use_cpe': args.use_cpe,
+                'norm_type': args.norm_type,
+                'subconv': args.subconv,
+            },
+        }
+        with (output_dir / "summary.json").open("w") as f:
+            json.dump(summary, f, indent=2)
 
 
 if __name__ == '__main__':

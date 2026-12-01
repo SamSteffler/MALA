@@ -95,21 +95,52 @@ class LayerNorm2d(nn.Module):
         x = self.norm(x) #(b h w c)
         x = x.permute(0, 3, 1, 2).contiguous()
         return x
-    
+
+
+def build_norm2d(norm_type: str, dim: int) -> nn.Module:
+    """Create a 2D normalization layer for ablation studies."""
+    if norm_type == 'ln':
+        return LayerNorm2d(dim, eps=1e-6)
+    if norm_type == 'bn':
+        return nn.BatchNorm2d(dim)
+    if norm_type == 'gn':
+        num_groups = min(32, dim)
+        while dim % num_groups != 0 and num_groups > 1:
+            num_groups //= 2
+        return nn.GroupNorm(num_groups, dim)
+    raise ValueError(f"Unsupported norm_type: {norm_type}")
+
+
+def apply_kernel_map(x: torch.Tensor, kernel_fn: str) -> torch.Tensor:
+    """Apply positive kernel feature map to Q/K in linear attention."""
+    if kernel_fn == 'elu1':
+        return F.elu(x) + 1.0
+    if kernel_fn == 'relu':
+        return F.relu(x) + 1e-6
+    if kernel_fn == 'silu1':
+        return F.silu(x) + 1.0
+    raise ValueError(f"Unsupported kernel_fn: {kernel_fn}")
+
 
 class AddLinearAttention(nn.Module):
 
-    def __init__(self, dim, num_heads):
+    def __init__(self, dim, num_heads, attn_mode='mala', kernel_fn='elu1',
+                 use_lepe=True, use_gate=True, use_rope=True):
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
-        self.qkvo = nn.Conv2d(dim, dim * 4, 1)
-        self.lepe = nn.Conv2d(dim, dim, 5, 1, 2, groups=dim)
+        self.attn_mode = attn_mode
+        self.kernel_fn = kernel_fn
+        self.use_lepe = use_lepe
+        self.use_gate = use_gate
+        self.use_rope = use_rope
+
+        proj_mult = 4 if use_gate else 3
+        self.qkvo = nn.Conv2d(dim, dim * proj_mult, 1)
+        self.lepe = nn.Conv2d(dim, dim, 5, 1, 2, groups=dim) if use_lepe else None
         self.proj = nn.Conv2d(dim, dim, 1)
         self.scale = self.head_dim ** -0.5
-        self.elu = nn.ELU()
-
 
     def forward(self, x: torch.Tensor, sin: torch.Tensor, cos: torch.Tensor):
         '''
@@ -118,39 +149,54 @@ class AddLinearAttention(nn.Module):
         cos: ((h w) d1)
         '''
         B, C, H, W = x.shape
-        qkvo = self.qkvo(x) #(b 3*c h w)
+        qkvo = self.qkvo(x)
         qkv = qkvo[:, :3*self.dim, :, :]
-        o = qkvo[:, 3*self.dim:, :, :]
-        lepe = self.lepe(qkv[:, 2*self.dim:, :, :]) # (b c h w)
+        o = qkvo[:, 3*self.dim:, :, :] if self.use_gate else None
+        lepe = self.lepe(qkv[:, 2*self.dim:, :, :]) if self.use_lepe else 0
 
-        q, k, v = rearrange(qkv, 'b (m n d) h w -> m b n (h w) d', m=3, n=self.num_heads) # (b n (h w) d)
+        q, k, v = rearrange(qkv, 'b (m n d) h w -> m b n (h w) d', m=3, n=self.num_heads)
 
-        q = self.elu(q) + 1
-        k = self.elu(k) + 1
+        q = apply_kernel_map(q, self.kernel_fn)
+        k = apply_kernel_map(k, self.kernel_fn)
 
         z = q @ k.mean(dim=-2, keepdim=True).transpose(-2, -1) * self.scale
 
-        q = theta_shift(q, sin, cos)
-        k = theta_shift(k, sin, cos)
+        if self.use_rope:
+            q = theta_shift(q, sin, cos)
+            k = theta_shift(k, sin, cos)
 
         kv = (k.transpose(-2, -1) * (self.scale / (H*W)) ** 0.5) @ (v * (self.scale / (H*W)) ** 0.5)
 
-        res = q @ kv * (1 + 1/(z + 1e-6)) - z * v.mean(dim=2, keepdim=True)
+        if self.attn_mode == 'mala':
+            res = q @ kv * (1 + 1/(z + 1e-6)) - z * v.mean(dim=2, keepdim=True)
+        elif self.attn_mode == 'std_linear':
+            res = (q @ kv) / (z + 1e-6)
+        elif self.attn_mode == 'mala_no_sub':
+            res = q @ kv * (1 + 1/(z + 1e-6))
+        else:
+            raise ValueError(f"Unsupported attn_mode: {self.attn_mode}")
 
         res = rearrange(res, 'b n (h w) d -> b (n d) h w', h=H, w=W)
         res = res + lepe
-        return self.proj(res * o)
+        if self.use_gate:
+            res = res * o
+        return self.proj(res)
     
 class VanillaSelfAttention(nn.Module):
 
-    def __init__(self, dim, num_heads):
+    def __init__(self, dim, num_heads, use_lepe=True, use_gate=True, use_rope=True):
         super().__init__()
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = self.head_dim ** (-0.5)
-        self.qkvo = nn.Conv2d(dim, dim * 4, 1)
-        self.lepe = nn.Conv2d(dim, dim, 5, 1, 2, groups=dim)
+        self.use_lepe = use_lepe
+        self.use_gate = use_gate
+        self.use_rope = use_rope
+
+        proj_mult = 4 if use_gate else 3
+        self.qkvo = nn.Conv2d(dim, dim * proj_mult, 1)
+        self.lepe = nn.Conv2d(dim, dim, 5, 1, 2, groups=dim) if use_lepe else None
         self.proj = nn.Conv2d(dim, dim, 1)
 
     def forward(self, x: torch.Tensor, sin: torch.Tensor, cos: torch.Tensor):
@@ -160,22 +206,24 @@ class VanillaSelfAttention(nn.Module):
         cos: ((h w) d1)
         '''
         B, C, H, W = x.shape
-        qkvo = self.qkvo(x) #(b 3*c h w)
+        qkvo = self.qkvo(x)
         qkv = qkvo[:, :3*self.dim, :, :]
-        o = qkvo[:, 3*self.dim:, :, :]
-        lepe = self.lepe(qkv[:, 2*self.dim:, :, :]) # (b c h w)
+        o = qkvo[:, 3*self.dim:, :, :] if self.use_gate else None
+        lepe = self.lepe(qkv[:, 2*self.dim:, :, :]) if self.use_lepe else 0
 
-        q, k, v = rearrange(qkv, 'b (m n d) h w -> m b n (h w) d', m=3, n=self.num_heads) # (b n (h w) d)
+        q, k, v = rearrange(qkv, 'b (m n d) h w -> m b n (h w) d', m=3, n=self.num_heads)
 
-
-        q = theta_shift(q, sin, cos)
-        k = theta_shift(k, sin, cos)
+        if self.use_rope:
+            q = theta_shift(q, sin, cos)
+            k = theta_shift(k, sin, cos)
 
         attn = torch.softmax(self.scale * q @ k.transpose(-1, -2), dim=-1) # (b n (h w) (h w))
         res = attn @ v # (b n (h w) d)
         res = rearrange(res, 'b n (h w) d -> b (n d) h w', h=H, w=W)
         res = res + lepe
-        return self.proj(res * o)
+        if self.use_gate:
+            res = res * o
+        return self.proj(res)
     
 class FeedForwardNetwork(nn.Module):
     def __init__(
@@ -218,27 +266,36 @@ class FeedForwardNetwork(nn.Module):
     
 class Block(nn.Module):
 
-    def __init__(self, flag, embed_dim, num_heads, ffn_dim, drop_path=0., layerscale=False, layer_init_value=1e-6):
+    def __init__(self, flag, embed_dim, num_heads, ffn_dim, drop_path=0., layerscale=False, layer_init_value=1e-6,
+                 attn_mode='mala', kernel_fn='elu1', use_lepe=True, use_gate=True, use_rope=True,
+                 use_cpe=True, norm_type='ln', subconv=True):
         super().__init__()
         self.layerscale = layerscale
         self.embed_dim = embed_dim
-        self.norm1 = LayerNorm2d(embed_dim, eps=1e-6)
+        self.use_cpe = use_cpe
+        self.norm1 = build_norm2d(norm_type, embed_dim)
         assert flag in ['l', 'v']
         if flag == 'l':
-            self.attn = AddLinearAttention(embed_dim, num_heads)
+            self.attn = AddLinearAttention(
+                embed_dim, num_heads, attn_mode=attn_mode, kernel_fn=kernel_fn,
+                use_lepe=use_lepe, use_gate=use_gate, use_rope=use_rope
+            )
         else:
-            self.attn = VanillaSelfAttention(embed_dim, num_heads)
+            self.attn = VanillaSelfAttention(
+                embed_dim, num_heads, use_lepe=use_lepe, use_gate=use_gate, use_rope=use_rope
+            )
         self.drop_path = DropPath(drop_path)
-        self.norm2 = LayerNorm2d(embed_dim, eps=1e-6)
-        self.ffn = FeedForwardNetwork(embed_dim, ffn_dim)
-        self.pos = nn.Conv2d(embed_dim, embed_dim, 3, 1, 1, groups=embed_dim)
+        self.norm2 = build_norm2d(norm_type, embed_dim)
+        self.ffn = FeedForwardNetwork(embed_dim, ffn_dim, subconv=subconv)
+        self.pos = nn.Conv2d(embed_dim, embed_dim, 3, 1, 1, groups=embed_dim) if use_cpe else None
 
         if layerscale:
             self.gamma_1 = nn.Parameter(layer_init_value * torch.ones(1, embed_dim, 1, 1),requires_grad=True)
             self.gamma_2 = nn.Parameter(layer_init_value * torch.ones(1, embed_dim, 1, 1),requires_grad=True)
 
     def forward(self, x: torch.Tensor, sin: torch.Tensor, cos: torch.Tensor):
-        x = x + self.pos(x)
+        if self.pos is not None:
+            x = x + self.pos(x)
         if self.layerscale:
             x = x + self.drop_path(self.gamma_1 * self.attn(self.norm1(x), sin, cos))
             x = x + self.drop_path(self.gamma_2 * self.ffn(self.norm2(x)))
@@ -293,7 +350,9 @@ class BasicLayer(nn.Module):
     def __init__(self, flags, embed_dim, out_dim, depth, num_heads,
                  ffn_dim=96., drop_path=0.,
                  downsample: PatchMerging=None,
-                 layerscale=False, layer_init_value=1e-6):
+                 layerscale=False, layer_init_value=1e-6,
+                 attn_mode='mala', kernel_fn='elu1', use_lepe=True, use_gate=True,
+                 use_rope=True, use_cpe=True, norm_type='ln', subconv=True):
 
         super().__init__()
         self.embed_dim = embed_dim
@@ -303,7 +362,9 @@ class BasicLayer(nn.Module):
         # build blocks
         self.blocks = nn.ModuleList([
             Block(flags[i], embed_dim, num_heads, ffn_dim, 
-                     drop_path[i] if isinstance(drop_path, list) else drop_path, layerscale, layer_init_value)
+                     drop_path[i] if isinstance(drop_path, list) else drop_path, layerscale, layer_init_value,
+                     attn_mode=attn_mode, kernel_fn=kernel_fn, use_lepe=use_lepe, use_gate=use_gate,
+                     use_rope=use_rope, use_cpe=use_cpe, norm_type=norm_type, subconv=subconv)
             for i in range(depth)])
 
         # patch merging layer
@@ -363,7 +424,9 @@ class MALA(nn.Module):
     def __init__(self, in_chans=3, num_classes=1000, flagss=[['l']*10, ['l']*10, ['v', 'v']*20, ['v']*10],
                  embed_dims=[96, 192, 384, 768], depths=[2, 2, 6, 2], num_heads=[3, 6, 12, 24], 
                  mlp_ratios=[3, 3, 3, 3], drop_path_rate=0.1, 
-                 projection=1024, layerscales=[False, False, False, False], layer_init_values=[1e-6, 1e-6, 1e-6, 1e-6]):
+                 projection=1024, layerscales=[False, False, False, False], layer_init_values=[1e-6, 1e-6, 1e-6, 1e-6],
+                 attn_mode='mala', kernel_fn='elu1', use_lepe=True, use_gate=True,
+                 use_rope=True, use_cpe=True, norm_type='ln', subconv=True):
         super().__init__()
 
         self.num_classes = num_classes
@@ -392,7 +455,15 @@ class MALA(nn.Module):
                 drop_path=dpr[sum(depths[:i_layer]):sum(depths[:i_layer + 1])],
                 downsample=PatchMerging if (i_layer < self.num_layers - 1) else None,
                 layerscale=layerscales[i_layer],
-                layer_init_value=layer_init_values[i_layer]
+                layer_init_value=layer_init_values[i_layer],
+                attn_mode=attn_mode,
+                kernel_fn=kernel_fn,
+                use_lepe=use_lepe,
+                use_gate=use_gate,
+                use_rope=use_rope,
+                use_cpe=use_cpe,
+                norm_type=norm_type,
+                subconv=subconv,
             )
             self.layers.append(layer)
             
@@ -443,9 +514,42 @@ class MALA(nn.Module):
         x = self.head(x).flatten(1)
         return x
     
+def _parse_stage_flags(stage_attn: str, depths):
+    stages = [s.strip() for s in stage_attn.split(',')]
+    if len(stages) != len(depths):
+        raise ValueError(f"Expected {len(depths)} stage flags in --stage-attn, got {stage_attn!r}")
+    return [[s] * max(d, 1) for s, d in zip(stages, depths)]
+
+
+def _build_mala_variant(args, **variant_kwargs):
+    if args is not None:
+        variant_kwargs['num_classes'] = getattr(args, 'nb_classes', 1000)
+        if getattr(args, 'drop_path', None) is not None:
+            variant_kwargs['drop_path_rate'] = args.drop_path
+        stage_attn = getattr(args, 'stage_attn', None)
+        if stage_attn is not None:
+            variant_kwargs['flagss'] = _parse_stage_flags(stage_attn, variant_kwargs['depths'])
+        for opt_key, attr_name in [
+            ('attn_mode', 'attn_mode'),
+            ('kernel_fn', 'kernel_fn'),
+            ('use_lepe', 'use_lepe'),
+            ('use_gate', 'use_gate'),
+            ('use_rope', 'use_rope'),
+            ('use_cpe', 'use_cpe'),
+            ('norm_type', 'norm_type'),
+            ('subconv', 'subconv'),
+        ]:
+            if hasattr(args, attr_name):
+                variant_kwargs[opt_key] = getattr(args, attr_name)
+    model = MALA(**variant_kwargs)
+    model.default_cfg = _cfg()
+    return model
+
+
 @register_model
 def MALA_T(args=None):
-    model = MALA(
+    return _build_mala_variant(
+        args,
         embed_dims=[64, 128, 256, 512],
         depths=[2, 2, 6, 2],
         num_heads=[1, 2, 4, 8],
@@ -453,14 +557,13 @@ def MALA_T(args=None):
         drop_path_rate=0.1,
         projection=2048,
         layerscales=[True, True, True, True],
-        layer_init_values=[1, 1, 1, 1]
+        layer_init_values=[1, 1, 1, 1],
     )
-    model.default_cfg = _cfg()
-    return model
     
 @register_model
 def MALA_S(args=None):
-    model = MALA(
+    return _build_mala_variant(
+        args,
         embed_dims=[64, 128, 320, 512],
         depths=[3, 5, 9, 3],
         num_heads=[1, 2, 5, 8],
@@ -468,14 +571,13 @@ def MALA_S(args=None):
         drop_path_rate=0.15,
         projection=2048,
         layerscales=[True, True, True, True],
-        layer_init_values=[1, 1, 1, 1]
+        layer_init_values=[1, 1, 1, 1],
     )
-    model.default_cfg = _cfg()
-    return model
 
 @register_model
 def MALA_B(args=None):
-    model = MALA(
+    return _build_mala_variant(
+        args,
         embed_dims=[96, 192, 384, 512],
         depths=[4, 6, 12, 6],
         num_heads=[1, 2, 6, 8],
@@ -483,14 +585,13 @@ def MALA_B(args=None):
         drop_path_rate=0.4,
         projection=2048,
         layerscales=[True, True, True, True],
-        layer_init_values=[1, 1, 1e-6, 1e-6]
+        layer_init_values=[1, 1, 1e-6, 1e-6],
     )
-    model.default_cfg = _cfg()
-    return model
 
 @register_model
 def MALA_L(args=None):
-    model = MALA(
+    return _build_mala_variant(
+        args,
         embed_dims=[96, 192, 448, 640],
         depths=[4, 7, 19, 8],
         num_heads=[1, 2, 7, 10],
@@ -498,8 +599,6 @@ def MALA_L(args=None):
         drop_path_rate=0.55,
         projection=2560,
         layerscales=[True, True, True, True],
-        layer_init_values=[1e-6, 1e-6, 1e-6, 1e-6]
+        layer_init_values=[1e-6, 1e-6, 1e-6, 1e-6],
     )
-    model.default_cfg = _cfg()
-    return model
 

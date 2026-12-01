@@ -1,0 +1,8 @@
+run,model,data_set,input_size,epochs,batch_size,max_accuracy,n_parameters,total_flops,total_time_sec,peak_vram_mb,attn_mode,stage_attn,kernel_fn,use_lepe,use_gate,use_rope,use_cpe,norm_type,subconv
+01_baseline_mala_t,MALA_T,CIFAR,128,30,64,52.05,14605028,838598656,3992.58,1676.85,mala,"l,l,v,v",elu1,True,True,True,True,ln,True
+02_std_linear_no_mag,MALA_T,CIFAR,128,30,64,52.11,14605028,838598656,3747.76,1651.56,std_linear,"l,l,v,v",elu1,True,True,True,True,ln,True
+03_all_mala_linear,MALA_T,CIFAR,128,30,64,52.31,14605028,840286208,4005.09,1714.08,mala,"l,l,l,l",elu1,True,True,True,True,ln,True
+04_all_softmax,MALA_T,CIFAR,128,30,64,52.44,14605028,1115226112,4994.02,2452.89,mala,"v,v,v,v",elu1,True,True,True,True,ln,True
+05_no_lepe_no_gate,MALA_T,CIFAR,128,30,64,50.18,13567076,780484608,3752.06,1523.79,mala,"l,l,v,v",elu1,False,False,True,True,ln,True
+06_norm_batchnorm,MALA_T,CIFAR,128,30,64,52.56,14605028,836730880,3861.54,1664.56,mala,"l,l,v,v",elu1,True,True,True,True,bn,True
+07_no_ffn_subconv,MALA_T,CIFAR,128,30,64,51.86,14501988,828792832,3790.78,1539.83,mala,"l,l,v,v",elu1,True,True,True,True,ln,False

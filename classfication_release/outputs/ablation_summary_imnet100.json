@@ -1,0 +1,71 @@
+[
+    {
+        "model": "MALA_T",
+        "data_set": "IMNET",
+        "input_size": 128,
+        "epochs": 30,
+        "batch_size": 64,
+        "n_parameters": 14605028,
+        "total_flops": 838598656,
+        "max_accuracy": 71.92,
+        "total_time_sec": 9425.31,
+        "peak_vram_mb": 1651.56,
+        "ablation": {
+            "attn_mode": "std_linear",
+            "stage_attn": "l,l,v,v",
+            "kernel_fn": "elu1",
+            "use_lepe": true,
+            "use_gate": true,
+            "use_rope": true,
+            "use_cpe": true,
+            "norm_type": "ln",
+            "subconv": true
+        }
+    },
+    {
+        "model": "MALA_T",
+        "data_set": "IMNET",
+        "input_size": 128,
+        "epochs": 30,
+        "batch_size": 64,
+        "n_parameters": 14605028,
+        "total_flops": 1115226112,
+        "max_accuracy": 72.16,
+        "total_time_sec": 11725.87,
+        "peak_vram_mb": 2448.14,
+        "ablation": {
+            "attn_mode": "mala",
+            "stage_attn": "v,v,v,v",
+            "kernel_fn": "elu1",
+            "use_lepe": true,
+            "use_gate": true,
+            "use_rope": true,
+            "use_cpe": true,
+            "norm_type": "ln",
+            "subconv": true
+        }
+    },
+    {
+        "model": "MALA_T",
+        "data_set": "IMNET",
+        "input_size": 128,
+        "epochs": 30,
+        "batch_size": 64,
+        "n_parameters": 14605028,
+        "total_flops": 838598656,
+        "max_accuracy": 71.12,
+        "total_time_sec": 9273.48,
+        "peak_vram_mb": 1675.49,
+        "ablation": {
+            "attn_mode": "mala",
+            "stage_attn": "l,l,v,v",
+            "kernel_fn": "elu1",
+            "use_lepe": true,
+            "use_gate": true,
+            "use_rope": true,
+            "use_cpe": true,
+            "norm_type": "ln",
+            "subconv": true
+        }
+    }
+]

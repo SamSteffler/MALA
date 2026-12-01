@@ -1,3 +1,6 @@
+Para informações sobre instalação e execução dos testes, olhar o arquivo [instalacao.md](instalacao.md).
+
+
 # [ICCV2025 highlight]Rectifying Magnitude Neglect in Linear Attention
 
 ### Arxiv

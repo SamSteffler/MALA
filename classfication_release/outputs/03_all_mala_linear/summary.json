@@ -1,0 +1,23 @@
+{
+  "model": "MALA_T",
+  "data_set": "CIFAR",
+  "input_size": 128,
+  "epochs": 30,
+  "batch_size": 64,
+  "n_parameters": 14605028,
+  "total_flops": 840286208,
+  "max_accuracy": 52.31,
+  "total_time_sec": 4005.09,
+  "peak_vram_mb": 1714.08,
+  "ablation": {
+    "attn_mode": "mala",
+    "stage_attn": "l,l,l,l",
+    "kernel_fn": "elu1",
+    "use_lepe": true,
+    "use_gate": true,
+    "use_rope": true,
+    "use_cpe": true,
+    "norm_type": "ln",
+    "subconv": true
+  }
+}

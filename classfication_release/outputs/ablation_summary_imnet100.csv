@@ -1,0 +1,4 @@
+run,model,data_set,input_size,epochs,batch_size,max_accuracy,n_parameters,total_flops,total_time_sec,peak_vram_mb,attn_mode,stage_attn,kernel_fn,use_lepe,use_gate,use_rope,use_cpe,norm_type,subconv
+02_std_linear_no_mag,MALA_T,IMNET,128,30,64,71.92,14605028,838598656,9425.31,1651.56,std_linear,"l,l,v,v",elu1,True,True,True,True,ln,True
+04_all_softmax,MALA_T,IMNET,128,30,64,72.16,14605028,1115226112,11725.87,2448.14,mala,"v,v,v,v",elu1,True,True,True,True,ln,True
+01_baseline_mala_t,MALA_T,IMNET,128,30,64,71.12,14605028,838598656,9273.48,1675.49,mala,"l,l,v,v",elu1,True,True,True,True,ln,True
